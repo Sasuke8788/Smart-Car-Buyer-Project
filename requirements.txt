@@ -1,0 +1,12 @@
+langgraph
+langchain
+langchain-openai
+langchain-community
+python-dotenv
+patchright
+lxml
+nest_asyncio
+playwright
+duckduckgo-search
+gradio
+pydantic
