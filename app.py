@@ -17,7 +17,6 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import END, StateGraph
 from langgraph.graph.message import MessagesState
 from pydantic import BaseModel, Field
-# Make sure these imports match your actual file structure
 from scrapers.cardekho_interface import WebsiteInterface
 from scrapers.json_interface import JsonInterface
 
@@ -37,9 +36,9 @@ REQUIRED_KEYS = ["city", "Budget", "Body Type"]
 NICE_TO_HAVE = ["Brand + Model", "Fuel Type", "Transmission"]
 
 QUESTION_TEXT = {
-    "city": "🌍 Which **city** are you looking in?",
-    "Budget": "💰 What is your max **budget**? (e.g., 15 Lakhs)",
-    "Body Type": "🚗 Preferred **body type**? (Sedan, SUV, Hatchback...)",
+    "city": " Which **city** are you looking in?",
+    "Budget": " What is your max **budget**? (e.g., 15 Lakhs)",
+    "Body Type": " Preferred **body type**? (Sedan, SUV, Hatchback...)",
 }
 
 class State(MessagesState):
@@ -101,14 +100,12 @@ def _clean_budget(text: str) -> Optional[str]:
     if not text: return None
     t = text.lower().replace(",", "").strip()
     try:
-        # Handle "15 lakhs", "1.5 cr", etc.
         mul = 1
         if "cr" in t: mul = 10000000
         elif "l" in t: mul = 100000
         val = float(re.search(r"[\d\.]+", t).group())
         return str(int(val * mul))
     except:
-        # Fallback: if just a number, assume raw value if > 1000, else lakhs
         try:
              val = float(re.search(r"[\d]+", t).group())
              return str(int(val * 100000)) if val < 1000 else str(int(val))
@@ -119,10 +116,9 @@ def ask_user_needs(state: State) -> State:
     if state.get("collected") is None: state["collected"] = {}
 
     if not msgs:
-        ui_output("👋 Hi! Let's find your car.\n\n" + QUESTION_TEXT["city"])
+        ui_output(" Hi! Let's find your car.\n\n" + QUESTION_TEXT["city"])
         user_msg = ui_input()
         msgs.append(HumanMessage(content=user_msg))
-        # Simple heuristic for first turn city
         if len(user_msg.split()) < 5: state["collected"]["city"] = user_msg.strip()
 
     if state.get("pending_key"):
@@ -136,8 +132,6 @@ def ask_user_needs(state: State) -> State:
         else:
              state["collected"][key] = val
         state["pending_key"] = None
-
-    # LLM refinement
     try:
         structured = Gemini.with_structured_output(Needs).invoke([SystemMessage(content=USER_NEEDS_PROMPT)] + msgs[-4:])
         for line in structured.user_needs.splitlines():
@@ -157,13 +151,12 @@ def ask_user_needs(state: State) -> State:
         state["next_node"] = "ask_user_needs"
         return state
 
-    summary = "**📋 Searching for:**\n" + "\n".join([f"- {k}: {v}" for k,v in state["collected"].items()])
-    ui_output(summary + "\n\n🔍 ...")
+    summary = "** Searching for:**\n" + "\n".join([f"- {k}: {v}" for k,v in state["collected"].items()])
+    ui_output(summary + "\n\n ...")
     state["next_node"] = "search_listings"
     return state
 
 def search_listings(state: State) -> State:
-    # Always re-filter based on current needs
     reqs = "\n".join([f"{k}: {v}" for k,v in state["collected"].items()])
     for iface in state["web_interfaces"]: iface.set_filters_from_llm_response(reqs)
     
@@ -171,7 +164,7 @@ def search_listings(state: State) -> State:
     state["listings"] = listings
 
     if not listings:
-        ui_output("😔 No cars matched. Try changing your filters (e.g., type 'increase budget').")
+        ui_output(" No cars matched. Try changing your filters (e.g., type 'increase budget').")
         user_msg = ui_input()
         state["messages"].append(HumanMessage(content=user_msg))
         state["next_node"] = "ask_user_needs"
@@ -183,14 +176,14 @@ def search_listings(state: State) -> State:
     end = min(start + PER_PAGE, len(listings))
     chunk = listings[start:end]
 
-    msg = f"### 🎯 Found {len(listings)} cars (Showing {start+1}-{end})\n\n"
+    msg = f"###  Found {len(listings)} cars (Showing {start+1}-{end})\n\n"
     for car in chunk:
-        msg += f"**🆔 {car['id']}** | {car['title']} | 💰 {car['price']}\n\n"
+        msg += f"** {car['id']}** | {car['title']} |  {car['price']}\n\n"
     
     opts = []
     if end < len(listings): opts.append("'next'")
     if page > 0: opts.append("'prev'")
-    msg += f"👉 Type an **ID** for details, {', '.join(opts) if opts else ''} or 'refine'."
+    msg += f"Type an **ID** for details, {', '.join(opts) if opts else ''} or 'refine'."
     ui_output(msg)
 
     user_msg = ui_input()
@@ -207,15 +200,11 @@ def search_listings(state: State) -> State:
         if "next" in txt: action = ActionEnum.PAGINATE_NEXT
         elif "prev" in txt: action = ActionEnum.PAGINATE_PREV
         elif "refine" in txt: action = ActionEnum.REFINE
-
-    # Fallback ID extraction if classifier misses it
     if action == ActionEnum.OTHER or (action == ActionEnum.SELECT and not lid):
-        # Look for exact ID match first
         for car in listings:
              if car["id"].lower() == txt:
                   action, lid = ActionEnum.SELECT, car["id"]
                   break
-        # Look for partial match if it's unique enough
         if not lid:
              matches = [c["id"] for c in listings if txt in c["id"].lower()]
              if len(matches) == 1:
@@ -227,7 +216,7 @@ def search_listings(state: State) -> State:
             state["selected_listing"] = sel
             state["next_node"] = "fetch_additional_info"
         else:
-            ui_output("❌ Invalid ID. Please copy exactly.")
+            ui_output(" Invalid ID. Please copy exactly.")
             state["next_node"] = "search_listings"
     elif action == ActionEnum.REFINE:
         state["collected"] = {}
@@ -246,7 +235,7 @@ def search_listings(state: State) -> State:
 
 def fetch_additional_info(state: State) -> State:
     car = state["selected_listing"]
-    ui_output(f"⏳ Fetching details for **{car['id']}**...")
+    ui_output(f" Fetching details for **{car['id']}**...")
     details = asyncio.run(state["web_interfaces"][0].crawl_listing(car["url"]))
     ui_output(details + "\n\nType 'back' for list, or 'end'.")
     user_msg = ui_input()
@@ -266,7 +255,7 @@ app = workflow.compile()
 def bot_loop():
     try: app.invoke(State(web_interfaces=[JsonInterface()], messages=[]))
     except Exception: traceback.print_exc()
-    ui_output("👋 Chat ended.")
+    ui_output(" Chat has ended.")
 
 def chat_wrapper(msg, history):
     if msg: input_queue.put(msg)
