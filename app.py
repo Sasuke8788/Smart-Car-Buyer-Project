@@ -36,9 +36,9 @@ REQUIRED_KEYS = ["city", "Budget", "Body Type"]
 NICE_TO_HAVE = ["Brand + Model", "Fuel Type", "Transmission"]
 
 QUESTION_TEXT = {
-    "city": " Which **city** are you looking in?",
-    "Budget": " What is your max **budget**? (e.g., 15 Lakhs)",
-    "Body Type": " Preferred **body type**? (Sedan, SUV, Hatchback...)",
+    "city": " Which city are you looking in?",
+    "Budget": " What is your max budget? (e.g., 15 Lakhs)",
+    "Body Type": " Preferred body type? (Sedan, SUV, Hatchback...)",
 }
 
 class State(MessagesState):
@@ -151,7 +151,7 @@ def ask_user_needs(state: State) -> State:
         state["next_node"] = "ask_user_needs"
         return state
 
-    summary = "** Searching for:**\n" + "\n".join([f"- {k}: {v}" for k,v in state["collected"].items()])
+    summary = "Searching for:\n" + "\n".join([f"- {k}: {v}" for k,v in state["collected"].items()])
     ui_output(summary + "\n\n ...")
     state["next_node"] = "search_listings"
     return state
@@ -176,14 +176,14 @@ def search_listings(state: State) -> State:
     end = min(start + PER_PAGE, len(listings))
     chunk = listings[start:end]
 
-    msg = f"###  Found {len(listings)} cars (Showing {start+1}-{end})\n\n"
+    msg = f"Found {len(listings)} cars (Showing {start+1}-{end})\n\n"
     for car in chunk:
         msg += f"** {car['id']}** | {car['title']} |  {car['price']}\n\n"
     
     opts = []
     if end < len(listings): opts.append("'next'")
     if page > 0: opts.append("'prev'")
-    msg += f"Type an **ID** for details, {', '.join(opts) if opts else ''} or 'refine'."
+    msg += f"Type an ID for details, {', '.join(opts) if opts else ''} or 'refine'."
     ui_output(msg)
 
     user_msg = ui_input()
@@ -235,7 +235,7 @@ def search_listings(state: State) -> State:
 
 def fetch_additional_info(state: State) -> State:
     car = state["selected_listing"]
-    ui_output(f" Fetching details for **{car['id']}**...")
+    ui_output(f" Fetching details for {car['id']}")
     details = asyncio.run(state["web_interfaces"][0].crawl_listing(car["url"]))
     ui_output(details + "\n\nType 'back' for list, or 'end'.")
     user_msg = ui_input()

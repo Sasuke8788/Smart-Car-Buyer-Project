@@ -15,7 +15,7 @@ def _normalize(text: Optional[str]) -> str:
     return text.strip().lower() if text else ""
 
 class JsonInterface(WebsiteInterface):
-    def __init__(self, data_path: str = "mock_data/cars.json"):
+    def __init__(self, data_path: str = "car_data/cars.json"):
         super().__init__()
         self.base_url = "https://www.cardekho.com"
         try:
@@ -90,7 +90,7 @@ class JsonInterface(WebsiteInterface):
         if not car: return "Details not found."
         
         lines = [
-            f"### 🚗 {car.get('year')} {car.get('brand')} {car.get('model')}",
+            f"###  {car.get('year')} {car.get('brand')} {car.get('model')}",
             f"**Variant:** {car.get('variant')}",
             "",
             "| Feature | Details |",
