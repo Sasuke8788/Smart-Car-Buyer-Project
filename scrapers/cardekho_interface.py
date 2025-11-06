@@ -1,4 +1,3 @@
-import asyncio
 import re
 from abc import ABC, abstractmethod
 from typing import Dict, List, Optional
@@ -8,15 +7,21 @@ from playwright.async_api import Page, async_playwright
 
 
 async def block_unnecessary_resources(route):
-    """Blocks images, stylesheets, and fonts to speed up scraping."""
-    if route.request.resource_type in ["image", "stylesheet", "font"]:
-        await route.abort()
-    else:
-        await route.continue_()
+    """Speed up by blocking heavy assets. Don't crash if routing fails."""
+    try:
+        if route.request.resource_type in ("image", "stylesheet", "font", "media"):
+            await route.abort()
+        else:
+            await route.continue_()
+    except Exception:
+        try:
+            await route.continue_()
+        except Exception:
+            pass
 
 
 class WebsiteInterface(ABC):
-    """Abstract base class for all website scrapers."""
+    """Abstract base for website scrapers."""
 
     def __init__(self):
         self.base_url = ""
@@ -25,27 +30,23 @@ class WebsiteInterface(ABC):
 
     @abstractmethod
     def get_filters_info(self) -> str:
-        """Returns instructions for the LLM on how to format filters."""
         pass
 
     @abstractmethod
-    async def crawl(self) -> Optional[List[Dict[str, str]]]:
-        """Crawls the website for a list of items based on set filters."""
+    async def crawl(self) -> List[Dict[str, str]]:
         pass
 
     @abstractmethod
     async def crawl_listing(self, listing_url: str) -> str:
-        """Crawls a single listing page for detailed information."""
         pass
 
     @abstractmethod
     def set_filters_from_llm_response(self, llm_response: str):
-        """Parses the LLM's response to set the scraper's filters."""
         pass
 
 
 class CardekhoInterface(WebsiteInterface):
-    """Scraper implementation for Cardekho.com."""
+    """Scraper for Cardekho used cars."""
 
     def __init__(self):
         super().__init__()
@@ -53,88 +54,121 @@ class CardekhoInterface(WebsiteInterface):
         self.url = f"{self.base_url}/used-cars"
 
     def get_filters_info(self) -> str:
-        """Provides a structured prompt for the LLM to extract user needs."""
-        return """You are an assistant that extracts car requirements into a key-value format.
-        Format: key: value (one per line)
-        Keys:
-        - city (pune)
-        - Budget (1000000)
-        - Brand + Model (Tata Harrier)
-        - Body Type (SUV)
-        - Fuel Type (Petrol)
-        - Transmission (Manual)
-        - Ownership (First owner)
-        - Model Year (2021)
-        - Seats (5 Seater)
-        """
+        return (
+            "Extract filters in key: value format (one per line). Keys:\n"
+            "- city (e.g., Pune)\n"
+            "- Budget (e.g., 1000000)\n"
+            "- Brand + Model (e.g., Honda City)\n"
+            "- Body Type (e.g., Sedan)\n"
+            "- Fuel Type (e.g., Petrol)\n"
+            "- Transmission (e.g., Manual)\n"
+            "- Ownership (e.g., First Owner)\n"
+            "- Model Year (e.g., 2020+)\n"
+            "- Seats (e.g., 5 Seater)\n"
+        )
 
     def set_filters_from_llm_response(self, llm_response: str):
-        """Parses the LLM's structured output into a filters dictionary."""
         self.filters = {}
         for line in llm_response.strip().splitlines():
-            if ':' in line:
-                key, value = line.split(':', 1)
-                self.filters[key.strip()] = value.strip()
-        print(f"Filters set: {self.filters}")
+            if ":" in line:
+                k, v = line.split(":", 1)
+                self.filters[k.strip()] = v.strip()
 
     async def _handle_city_selection(self, page: Page):
-        """Robustly handles the mandatory city selection popup."""
-        city = self.filters.get('city', 'pune').capitalize()
-        print(f"Waiting for city selection popup...")
-        popup_heading_locator = page.get_by_role("heading", name="What is your location?")
-        await popup_heading_locator.wait_for(state='visible', timeout=20000)
-        print(f"Popup found. Selecting '{city}'...")
-        city_locator = page.get_by_role("listitem").filter(has_text=city)
-        await city_locator.click()
-        await popup_heading_locator.wait_for(state='hidden', timeout=15000)
-        print("City selected and page has reloaded.")
+        """Handle city popup or auto-redirect to city page."""
+        city = (self.filters.get("city") or "Pune").strip().title()
+        try:
+            # If popup shows
+            await page.wait_for_selector("text=What is your location?", timeout=5000)
+            # Some variants have a search input
+            search = page.locator("input[placeholder*='Search city']")
+            if await search.count():
+                await search.fill(city)
+                await page.wait_for_timeout(500)
+                await page.locator("li", has_text=city).first.click()
+            else:
+                # Fallback: clickable city list item
+                await page.get_by_role("listitem").filter(has_text=city).first.click()
+            await page.wait_for_load_state("networkidle", timeout=12000)
+        except Exception:
+            # No popup is fine; the site may already auto-redirect by geo
+            pass
 
-    async def _click_filter_and_wait(self, page: Page, label_text: str):
-        """Clicks a filter and waits for the page's loading spinner to disappear."""
-        print(f"   - Applying filter: {label_text}")
-        locator = page.locator("label").filter(has_text=re.compile(f"^{label_text}$"))
-        await locator.click()
-        overlay_locator = page.locator('span.gsc_overlay1')
-        await overlay_locator.wait_for(state='hidden', timeout=20000)
-        print(f"   - Successfully applied: {label_text}")
+        # If the site redirected to a city-specific URL like .../used-cars+in+pune, capture it
+        current_url = page.url
+        if "used-cars" in current_url and "+in+" in current_url:
+            self.url = current_url
+
+    async def _click_filter(self, page: Page, text: str):
+        loc = page.locator("label", has_text=re.compile(fr"^{re.escape(text)}$", re.I)).first
+        await loc.click()
+        try:
+            await page.wait_for_load_state("networkidle", timeout=8000)
+        except Exception:
+            await page.wait_for_timeout(800)
+
+    def _budget_label(self, value: str) -> Optional[str]:
+        """Map budget (INR) to Cardekho bucket label."""
+        try:
+            amt = int(re.sub(r"[^\d]", "", value))
+        except Exception:
+            return None
+        if amt <= 0:
+            return None
+        lakhs = amt / 100000.0
+        if lakhs <= 2:
+            return "Under ₹2 Lakh"
+        if lakhs <= 3:
+            return "₹2 - ₹3 Lakh"
+        if lakhs <= 5:
+            return "₹3 - ₹5 Lakh"
+        if lakhs <= 8:
+            return "₹5 - ₹8 Lakh"
+        if lakhs <= 10:
+            return "₹8 - ₹10 Lakh"
+        return "Above ₹10 Lakh"
 
     async def _apply_filters(self, page: Page):
-        """Iterates through the filters dictionary and applies them on the page."""
-        print("Applying filters...")
-        filter_order = ['Budget', 'Body Type', 'Brand + Model', 'Model Year', 'Fuel Type', 'Transmission', 'Ownership', 'Seats']
-        
-        for key in filter_order:
-            if not self.filters.get(key): continue
-            value = self.filters[key]
-            
+        order = ["Budget", "Body Type", "Brand + Model", "Model Year", "Fuel Type", "Transmission", "Ownership", "Seats"]
+        for k in order:
+            v = self.filters.get(k)
+            if not v:
+                continue
             try:
-                if key == 'Budget':
-                    budget_lakhs = int(value) / 100000
-                    if budget_lakhs <= 2: label = "Under ₹2 Lakh"
-                    elif budget_lakhs <= 3: label = "₹2 - ₹3 Lakh"
-                    elif budget_lakhs <= 5: label = "₹3 - ₹5 Lakh"
-                    elif budget_lakhs <= 8: label = "₹5 - ₹8 Lakh"
-                    elif budget_lakhs <= 10: label = "₹8 - ₹10 Lakh"
-                    else: label = "Above ₹10 Lakh"
-                    await self._click_filter_and_wait(page, label)
-
-                elif key == 'Brand + Model':
-                    parts = value.split(' ', 1)
-                    brand = parts[0]
-                    model = parts[1] if len(parts) > 1 else None
-                    if brand: await self._click_filter_and_wait(page, brand)
-                    if model: await self._click_filter_and_wait(page, model)
-                
+                if k == "Budget":
+                    label = self._budget_label(v)
+                    if label:
+                        await self._click_filter(page, label)
+                elif k == "Brand + Model":
+                    parts = v.split()
+                    if len(parts) >= 2:
+                        brand = " ".join(parts[:-1])
+                        model = parts[-1]
+                        try:
+                            await self._click_filter(page, brand)
+                        except Exception:
+                            pass
+                        try:
+                            await self._click_filter(page, model)
+                        except Exception:
+                            pass
+                    else:
+                        await self._click_filter(page, v)
                 else:
-                    await self._click_filter_and_wait(page, value)
-            
-            except Exception as e:
-                print(f"Could not apply filter '{key}: {value}'. Error: {e}")
+                    await self._click_filter(page, v)
+            except Exception:
+                # If a specific label isn't present, skip silently
+                pass
 
-    async def crawl(self) -> Optional[List[Dict[str, str]]]:
-        """Main method to automate the browser, apply filters, and scrape search results."""
-        listings = []
-        browser = None
+        try:
+            await page.wait_for_load_state("networkidle", timeout=8000)
+        except Exception:
+            pass
+
+    async def crawl(self) -> List[Dict[str, str]]:
+        """Open search page, ensure city and filters, then scrape results."""
+        listings: List[Dict[str, str]] = []
+        browser = context = page = None
         try:
             async with async_playwright() as p:
                 browser = await p.chromium.launch(headless=True)
@@ -142,53 +176,66 @@ class CardekhoInterface(WebsiteInterface):
                 page = await context.new_page()
                 await page.route("**/*", block_unnecessary_resources)
 
-                print(f"Navigating to base page: {self.url}")
                 await page.goto(self.url, wait_until="domcontentloaded", timeout=60000)
                 await self._handle_city_selection(page)
+
+                # Update url if redirected
+                if page.url != self.url:
+                    self.url = page.url
+
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=8000)
+                except Exception:
+                    pass
+
                 await self._apply_filters(page)
 
-                print("All filters applied. Scraping results...")
+                # Parse current HTML
                 tree = html.fromstring(await page.content())
-                items = tree.xpath('//div[@class="holder" and .//a[contains(@class, "carName")]]')
-                print(f"Found {len(items)} listing elements on the page.")
-                
-                if not items: return []
 
+                # Robust container selection
+                items = tree.xpath('//div[contains(@class,"holder")][.//a[contains(@class,"carName")]]')
                 for i, item in enumerate(items):
-                    title_el = item.xpath('.//div[contains(@class,"title")]/a')
-                    price_el = item.xpath('.//span[@class="price"]')
-                    details_el = item.xpath('.//div[contains(@class,"truncate")]/span/text()')
+                    title_a = item.xpath('.//div[contains(@class,"title")]/a')
+                    price_sp = item.xpath('.//span[contains(@class,"price")]')
+                    if not title_a or not price_sp:
+                        continue
+                    title = title_a[0].text_content().strip()
+                    price = price_sp[0].text_content().strip()
+                    href = title_a[0].get("href") or ""
+                    url = href if href.startswith("http") else self.base_url + href
 
-                    if not title_el or not price_el: continue
-
-                    title = title_el[0].text_content().strip()
-                    price = price_el[0].text_content().strip()
-                    url = self.base_url + title_el[0].get('href', '')
-                    
                     mileage = "N/A"
-                    if details_el:
-                        km_detail = next((d for d in details_el if "km" in d), None)
-                        if km_detail: mileage = km_detail.strip()
+                    detail_texts = item.xpath('.//div[contains(@class,"truncate")]//span//text()')
+                    for d in detail_texts:
+                        if re.search(r"\b\d[\d,.\s]*\s*km\b", d, re.I):
+                            mileage = re.sub(r"\s+", " ", d).strip()
+                            break
 
                     listings.append({
-                        "id": f"Cardekho_{i}", 
-                        "title": title, 
-                        "price": price, 
-                        "mileage": mileage, 
+                        "id": f"Cardekho_{i}",
+                        "title": title,
+                        "price": price,
+                        "mileage": mileage,
                         "url": url
                     })
-                
-                print(f"Final count: {len(listings)} valid listings extracted.")
-        except Exception as e:
-            print(f"A fatal error occurred during the crawl process: {e}")
-            return None
+
+        except Exception:
+            # On any fatal failure, return what we have (likely empty)
+            return listings
         finally:
-            if browser: await browser.close()
+            try:
+                if context:
+                    await context.close()
+            finally:
+                if browser:
+                    await browser.close()
+
         return listings
 
     async def crawl_listing(self, listing_url: str) -> str:
-        """Navigates to a specific car listing page and scrapes its detailed information."""
-        browser = None
+        """Open a listing page and extract Key Specifications + Overview if present."""
+        browser = context = None
         try:
             async with async_playwright() as p:
                 browser = await p.chromium.launch(headless=True)
@@ -196,39 +243,42 @@ class CardekhoInterface(WebsiteInterface):
                 page = await context.new_page()
                 await page.route("**/*", block_unnecessary_resources)
 
-                print(f"Navigating to listing: {listing_url}")
                 await page.goto(listing_url, wait_until="domcontentloaded", timeout=60000)
-                await page.locator('//div[@id="overview"]').wait_for(state='visible', timeout=20000)
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=10000)
+                except Exception:
+                    pass
+
                 tree = html.fromstring(await page.content())
-                
-                # Extract Key Specifications
-                spec_section = tree.xpath('//div[@id="keySpecsContainer"]')
+
+                # Key specs
                 specs_text = "**Key Specifications:**\n"
-                if spec_section:
-                    spec_items = spec_section[0].xpath('.//li')
-                    for item in spec_items:
-                        full_text = ''.join(item.xpath('.//text()')).strip()
-                        if full_text:
-                            cleaned_text = re.sub(r'\s+', ' ', full_text)
-                            specs_text += f"- {cleaned_text}\n"
+                spec_items = tree.xpath('//div[@id="keySpecsContainer"]//li')
+                for li in spec_items:
+                    t = " ".join(li.xpath(".//text()")).strip()
+                    if t:
+                        specs_text += f"- {t}\n"
 
-                # Extract Vehicle Overview Summary
-                overview_section = tree.xpath('//div[@id="overview" and contains(@class, "gsc_row")]')
+                # Overview (if exists)
                 overview_text = "\n**Vehicle Overview:**\n"
-                if overview_section:
-                    overview_items = overview_section[0].xpath('.//li/div[1]')
-                    for item in overview_items:
-                        full_text = ''.join(item.xpath('.//text()')).strip()
-                        if full_text:
-                            cleaned_text = re.sub(r'\s+', ' ', full_text)
-                            overview_text += f"- {cleaned_text}\n"
+                overview_items = tree.xpath('//div[@id="overview"]//li//div[1] | //div[@id="overview"]//li')
+                out_count = 0
+                for it in overview_items:
+                    t = " ".join(it.xpath(".//text()")).strip()
+                    if t:
+                        overview_text += f"- {t}\n"
+                        out_count += 1
 
-                if len(specs_text) < 30 and len(overview_text) < 30:
-                    return "Sorry, I couldn't extract detailed information for this listing."
-                
-                return specs_text + overview_text
-        except Exception as e:
-            print(f"Error crawling listing URL {listing_url}: {e}")
-            return f"An error occurred while trying to fetch details for this listing."
+                # If nothing meaningful, return a fallback
+                if len(specs_text.strip()) <= len("**Key Specifications:**"):
+                    return "No detailed specs available."
+                return specs_text + (overview_text if out_count else "")
+        except Exception:
+            return "Could not fetch details for this listing."
         finally:
-            if browser: await browser.close()
+            try:
+                if context:
+                    await context.close()
+            finally:
+                if browser:
+                    await browser.close()

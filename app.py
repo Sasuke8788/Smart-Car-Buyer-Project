@@ -1,12 +1,13 @@
-import asyncio
 import os
+import asyncio
 import queue
 import re
 import threading
 import time
 import traceback
 from enum import Enum
-from typing import Dict, List, Literal, Optional
+from typing import Dict, List, Optional
+from urllib.parse import urlparse
 
 import gradio as gr
 import nest_asyncio
@@ -15,294 +16,267 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import END, StateGraph
 from langgraph.graph.message import MessagesState
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+# Make sure these imports match your actual file structure
+from scrapers.cardekho_interface import WebsiteInterface
+from scrapers.json_interface import JsonInterface
 
-from scrapers.cardekho_interface import CardekhoInterface, WebsiteInterface
+os.environ.setdefault("GRPC_VERBOSITY", "ERROR")
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
 nest_asyncio.apply()
 load_dotenv()
 
-os.environ["LANGCHAIN_TRACING_V2"] = "false"
-gemini_api_key = os.getenv('GEMINI_API_KEY')
-if not gemini_api_key:
-    raise ValueError("ERROR: GEMINI_API_KEY not found. Please set it in your .env file.")
-os.environ["GOOGLE_API_KEY"] = gemini_api_key
+API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+if not API_KEY:
+    raise RuntimeError("Set GEMINI_API_KEY or GOOGLE_API_KEY in your .env")
 
-Gemini = ChatGoogleGenerativeAI(model="gemini-2.5-flash")
+Gemini = ChatGoogleGenerativeAI(model="gemini-2.5-flash", google_api_key=API_KEY)
+
+REQUIRED_KEYS = ["city", "Budget", "Body Type"]
+NICE_TO_HAVE = ["Brand + Model", "Fuel Type", "Transmission"]
+
+QUESTION_TEXT = {
+    "city": "🌍 Which **city** are you looking in?",
+    "Budget": "💰 What is your max **budget**? (e.g., 15 Lakhs)",
+    "Body Type": "🚗 Preferred **body type**? (Sedan, SUV, Hatchback...)",
+}
 
 class State(MessagesState):
-    user_needs: Optional[str] = None
     web_interfaces: List[WebsiteInterface] = []
     listings: List[Dict[str, str]] = []
     selected_listing: Optional[Dict[str, str]] = None
-    additional_info: Optional[str] = None
     next_node: Optional[str] = None
+    collected: Dict[str, str] = {}
+    pending_key: Optional[str] = None
+    listings_page: int = 0
 
-class NextStep(Enum):
-    ASK_USER_NEEDS = "ask_user_needs"
-    BUILD_FILTERS = "build_filters"
-    IRRELEVANT = "irrelevant"
+class Needs(BaseModel):
+    user_needs: str = Field(description="Key-value pairs of extracted needs")
 
-class UserNeeds(BaseModel):
-    user_needs: str
-    next_step: NextStep
+class ActionEnum(str, Enum):
+    SELECT = "select_listing"
+    REFINE = "refine_search"
+    PAGINATE_NEXT = "next_page"
+    PAGINATE_PREV = "prev_page"
+    END = "end_conversation"
+    OTHER = "other"
 
-class UserResponse(BaseModel):
-    action: Literal['select_listing', 'refine_search', 'end_conversation']
-    listing_id: Optional[str] = None
+class Response(BaseModel):
+    action: ActionEnum
+    listing_id: Optional[str] = Field(default=None)
 
-USER_NEEDS_gemini = Gemini.with_structured_output(UserNeeds)
-CLASSIFIER_gemini = Gemini.with_structured_output(UserResponse)
+USER_NEEDS_PROMPT = """You are a helpful car assistant. Extract requirements into 'Key: Value' format.
+Use ONLY these keys: city, Budget, Body Type, Fuel Type, Transmission.
+If the user says "luxury car", set Body Type to "luxury".
+Example:
+city: Pune
+Budget: 1500000
+Body Type: Sedan
+"""
+
+CLASSIFIER_PROMPT = """Classify the message:
+- `select_listing`: user wants details for a specific ID. Extract the ID.
+- `refine_search`: user wants to change filters (e.g., "change city", "try suv").
+- `next_page`: user wants more results.
+- `end_conversation`: user is done.
+- `other`: anything else.
+"""
 
 input_queue = queue.Queue()
 output_queue = queue.Queue()
 waiting_for_input = False
 
-def get_user_input(*args, **kwargs):
+def ui_input(*_):
     global waiting_for_input
     waiting_for_input = True
-    user_input = input_queue.get()
-    waiting_for_input = False
-    return user_input
+    try: return input_queue.get(timeout=600)
+    except queue.Empty: return "end"
+    finally: waiting_for_input = False
 
-def show_assistant_output(*args, **kwargs):
-    result = " ".join(map(str, args))
-    result = re.sub(r'\033\[\d+m', '', result)
-    output_queue.put(result)
+def ui_output(text: str):
+    output_queue.put(str(text))
+
+def _clean_budget(text: str) -> Optional[str]:
+    if not text: return None
+    t = text.lower().replace(",", "").strip()
+    try:
+        # Handle "15 lakhs", "1.5 cr", etc.
+        mul = 1
+        if "cr" in t: mul = 10000000
+        elif "l" in t: mul = 100000
+        val = float(re.search(r"[\d\.]+", t).group())
+        return str(int(val * mul))
+    except:
+        # Fallback: if just a number, assume raw value if > 1000, else lakhs
+        try:
+             val = float(re.search(r"[\d]+", t).group())
+             return str(int(val * 100000)) if val < 1000 else str(int(val))
+        except: return None
 
 def ask_user_needs(state: State) -> State:
-    messages = state["messages"]
-    if not messages:
-        greeting = "Hello! I'm your car buying assistant. To help me find the perfect used car, please tell me your requirements (e.g., city, budget, car type, brand)."
-        show_assistant_output(greeting)
-        user_response = get_user_input()
-        messages.append(HumanMessage(content=user_response))
-    else:
-        system_message = (
-            "You are a helpful and friendly car buying assistant for a user in India. Your ONLY goal is to understand their needs for a used car. "
-            "The user might use terms like 'Lakhs' for budget. Acknowledge this naturally. "
-            "Your task is to gather details for these filters: City, Budget, Body Type, Brand + Model, Model Year, Ownership, Seats, Transmission, and Fuel Type. "
-            "If the user provides new information, acknowledge it. Then, politely ask for the most important missing details, like Budget and Body Type. "
-            "Keep your responses concise and focused on car requirements."
-        )
-        if state.get("user_needs"):
-            system_message += f"\n\nSo far, I know this about the user's needs:\n{state['user_needs']}"
+    msgs = state["messages"]
+    if state.get("collected") is None: state["collected"] = {}
 
-        response = Gemini.invoke([SystemMessage(content=system_message), *messages])
-        show_assistant_output(response.content)
-        user_response = get_user_input()
-        messages.extend([AIMessage(content=response.content), HumanMessage(content=user_response)])
+    if not msgs:
+        ui_output("👋 Hi! Let's find your car.\n\n" + QUESTION_TEXT["city"])
+        user_msg = ui_input()
+        msgs.append(HumanMessage(content=user_msg))
+        # Simple heuristic for first turn city
+        if len(user_msg.split()) < 5: state["collected"]["city"] = user_msg.strip()
 
-    summarization_prompt = [
-        SystemMessage(
-            "You are an expert at summarizing car requirements. Analyze the conversation and extract the user's needs into clear bullet points. "
-            "Then, decide the next step. The user is looking for a used car in India."
-        ),
-        *messages,
-        SystemMessage(
-            "Based on the conversation summary, determine the next step: "
-            "- If key details like budget and city are present, set next_step to 'build_filters'. "
-            "- If the user has just said hello or not provided enough details, set next_step to 'ask_user_needs'. "
-            "- If the topic is clearly not about buying a car, set next_step to 'irrelevant'."
-        )
-    ]
+    if state.get("pending_key"):
+        last_human = msgs[-1].content if isinstance(msgs[-1], HumanMessage) else ui_input()
+        if not isinstance(msgs[-1], HumanMessage): msgs.append(HumanMessage(content=last_human))
+        key = state["pending_key"]
+        val = last_human.strip()
+        if key == "Budget":
+             b = _clean_budget(val)
+             if b: state["collected"][key] = b
+        else:
+             state["collected"][key] = val
+        state["pending_key"] = None
 
-    parsed_response = USER_NEEDS_gemini.invoke(summarization_prompt)
-    state["user_needs"] = parsed_response.user_needs
-    state["next_node"] = parsed_response.next_step.value
-
-    if state["next_node"] == 'build_filters':
-        summary_message = f"OK, I've summarized your needs as follows:\n\n{state['user_needs']}\n\nI'll start searching now."
-        messages.append(AIMessage(content=summary_message))
-        show_assistant_output(summary_message)
-
-    return state
-
-def build_filters(state: State) -> State:
-    show_assistant_output("Building search filters based on your needs...")
-    interface = state["web_interfaces"][0]
+    # LLM refinement
     try:
-        instructions = interface.get_filters_info()
-        prompt = [
-            SystemMessage(content=instructions),
-            HumanMessage(content=f"Here are the user's car requirements:\n\n{state['user_needs']}")
-        ]
-        filter_str = Gemini.invoke(prompt).content.strip()
-        interface.set_filters_from_llm_response(filter_str)
-        show_assistant_output(f"Successfully set filters for {interface.__class__.__name__}.")
-    except Exception as e:
-        show_assistant_output(f"Sorry, I had trouble building the search filters. Error: {e}")
-        state['next_node'] = 'ask_user_needs'
-    return state
+        structured = Gemini.with_structured_output(Needs).invoke([SystemMessage(content=USER_NEEDS_PROMPT)] + msgs[-4:])
+        for line in structured.user_needs.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                if k.strip() in REQUIRED_KEYS + NICE_TO_HAVE and v.strip():
+                     state["collected"][k.strip()] = v.strip()
+    except: pass
 
-async def fetch_listings_from_sources(web_interfaces: List[WebsiteInterface]) -> List[Dict[str, str]]:
-    tasks = [interface.crawl() for interface in web_interfaces]
-    results = await asyncio.gather(*tasks)
-    return [listing for sublist in results if sublist is not None for listing in sublist]
+    missing = next((k for k in REQUIRED_KEYS if not state["collected"].get(k)), None)
+    if missing:
+        q = QUESTION_TEXT[missing]
+        ui_output(q)
+        ans = ui_input()
+        msgs.extend([AIMessage(content=q), HumanMessage(content=ans)])
+        state["pending_key"] = missing
+        state["next_node"] = "ask_user_needs"
+        return state
+
+    summary = "**📋 Searching for:**\n" + "\n".join([f"- {k}: {v}" for k,v in state["collected"].items()])
+    ui_output(summary + "\n\n🔍 ...")
+    state["next_node"] = "search_listings"
+    return state
 
 def search_listings(state: State) -> State:
-    show_assistant_output("Searching for listings, this may take a moment...")
-    listings = asyncio.run(fetch_listings_from_sources(state["web_interfaces"]))
-
-    if listings is None:
-        show_assistant_output("Sorry, I encountered an error while searching. Let's try refining the search.")
-        state["next_node"] = "ask_user_needs"
-        return state
+    # Always re-filter based on current needs
+    reqs = "\n".join([f"{k}: {v}" for k,v in state["collected"].items()])
+    for iface in state["web_interfaces"]: iface.set_filters_from_llm_response(reqs)
+    
+    listings = asyncio.run(state["web_interfaces"][0].crawl())
+    state["listings"] = listings
 
     if not listings:
-        show_assistant_output("I couldn't find any listings for those criteria. Let's try refining your search.")
+        ui_output("😔 No cars matched. Try changing your filters (e.g., type 'increase budget').")
+        user_msg = ui_input()
+        state["messages"].append(HumanMessage(content=user_msg))
         state["next_node"] = "ask_user_needs"
         return state
 
-    state["listings"] = listings
-    ai_message = f"Found {len(listings)} listings. Here are the top 5:\n\n"
-    for i, listing in enumerate(listings[:5], 1):
-        ai_message += f"**{i}. {listing.get('title', 'N/A')}**\n"
-        ai_message += f"   - Price: {listing.get('price', 'N/A')}\n"
-        ai_message += f"   - Mileage: {listing.get('mileage', 'N/A')}\n"
-        ai_message += f"   - ID: `{listing.get('id', 'N/A')}`\n\n"
+    page = state.get("listings_page", 0)
+    PER_PAGE = 5
+    start = page * PER_PAGE
+    end = min(start + PER_PAGE, len(listings))
+    chunk = listings[start:end]
 
-    ai_message += "You can select a listing by its ID, ask to refine the search, or type 'end' to finish."
-    show_assistant_output(ai_message)
+    msg = f"### 🎯 Found {len(listings)} cars (Showing {start+1}-{end})\n\n"
+    for car in chunk:
+        msg += f"**🆔 {car['id']}** | {car['title']} | 💰 {car['price']}\n\n"
+    
+    opts = []
+    if end < len(listings): opts.append("'next'")
+    if page > 0: opts.append("'prev'")
+    msg += f"👉 Type an **ID** for details, {', '.join(opts) if opts else ''} or 'refine'."
+    ui_output(msg)
 
-    user_response_text = get_user_input()
-    classifier_prompt = [
-        SystemMessage("Classify the user's response: 'select_listing', 'refine_search', or 'end_conversation'. If selecting, extract the listing_id."),
-        HumanMessage(content=user_response_text)
-    ]
-    parsed_response = CLASSIFIER_gemini.invoke(classifier_prompt)
-    state["messages"].append(HumanMessage(content=user_response_text))
+    user_msg = ui_input()
+    state["messages"].append(HumanMessage(content=user_msg))
+    txt = user_msg.strip().lower()
 
-    if parsed_response.action == "select_listing" and parsed_response.listing_id:
-        raw_id = parsed_response.listing_id.strip().replace("`", "")
-        selected_listing = next((l for l in listings if raw_id in l["id"]), None)
-        if selected_listing:
-            state["selected_listing"] = selected_listing
+    try:
+        parsed = Gemini.with_structured_output(Response).invoke([
+            SystemMessage(content=CLASSIFIER_PROMPT), HumanMessage(content=user_msg)
+        ])
+        action, lid = parsed.action, parsed.listing_id
+    except:
+        action = ActionEnum.OTHER
+        if "next" in txt: action = ActionEnum.PAGINATE_NEXT
+        elif "prev" in txt: action = ActionEnum.PAGINATE_PREV
+        elif "refine" in txt: action = ActionEnum.REFINE
+
+    # Fallback ID extraction if classifier misses it
+    if action == ActionEnum.OTHER or (action == ActionEnum.SELECT and not lid):
+        # Look for exact ID match first
+        for car in listings:
+             if car["id"].lower() == txt:
+                  action, lid = ActionEnum.SELECT, car["id"]
+                  break
+        # Look for partial match if it's unique enough
+        if not lid:
+             matches = [c["id"] for c in listings if txt in c["id"].lower()]
+             if len(matches) == 1:
+                  action, lid = ActionEnum.SELECT, matches[0]
+
+    if action == ActionEnum.SELECT and lid:
+        sel = next((x for x in listings if x["id"].lower() == lid.lower()), None)
+        if sel:
+            state["selected_listing"] = sel
             state["next_node"] = "fetch_additional_info"
         else:
-            show_assistant_output(f"Invalid ID '{raw_id}'. Please try again.")
+            ui_output("❌ Invalid ID. Please copy exactly.")
             state["next_node"] = "search_listings"
-    elif parsed_response.action == "refine_search":
+    elif action == ActionEnum.REFINE:
+        state["collected"] = {}
         state["next_node"] = "ask_user_needs"
+    elif action == ActionEnum.PAGINATE_NEXT:
+         state["listings_page"] = min(page + 1, (len(listings)-1)//PER_PAGE)
+         state["next_node"] = "search_listings"
+    elif action == ActionEnum.PAGINATE_PREV:
+         state["listings_page"] = max(0, page - 1)
+         state["next_node"] = "search_listings"
+    elif action == ActionEnum.END:
+        state["next_node"] = END
     else:
-        state["next_node"] = "end"
-
+        state["next_node"] = "search_listings"
     return state
 
 def fetch_additional_info(state: State) -> State:
-    listing = state.get("selected_listing")
-    if not listing or not listing.get("url"):
-        show_assistant_output("Something went wrong with that listing. Let's go back to the search results.")
-        state["next_node"] = "search_listings"
-        return state
-
-    show_assistant_output(f"Fetching more details for: {listing.get('title', 'N/A')}...")
-    interface = state["web_interfaces"][0]
-
-    details = asyncio.run(interface.crawl_listing(listing["url"]))
-    state["additional_info"] = details
-    show_assistant_output(details)
-
-    show_assistant_output("\nYou can select another listing by ID, refine the search, or type 'end' to finish.")
-
-    user_response_text = get_user_input()
-    classifier_prompt = [
-        SystemMessage("Classify the user's response: 'select_listing', 'refine_search', or 'end_conversation'. If selecting, extract the listing_id."),
-        HumanMessage(content=user_response_text)
-    ]
-    parsed_response = CLASSIFIER_gemini.invoke(classifier_prompt)
-    state["messages"].append(HumanMessage(content=user_response_text))
-
-    if parsed_response.action == "select_listing" and parsed_response.listing_id:
-        raw_id = parsed_response.listing_id.strip().replace("`", "")
-        selected_listing = next((l for l in state["listings"] if raw_id in l["id"]), None)
-        if selected_listing:
-            state["selected_listing"] = selected_listing
-            state["next_node"] = "fetch_additional_info"
-        else:
-            show_assistant_output(f"Invalid ID '{raw_id}'. Please try again.")
-            state["next_node"] = "search_listings"
-    elif parsed_response.action == "refine_search":
-        state["next_node"] = "ask_user_needs"
-    else:
-        state["next_node"] = "end"
-
+    car = state["selected_listing"]
+    ui_output(f"⏳ Fetching details for **{car['id']}**...")
+    details = asyncio.run(state["web_interfaces"][0].crawl_listing(car["url"]))
+    ui_output(details + "\n\nType 'back' for list, or 'end'.")
+    user_msg = ui_input()
+    state["next_node"] = END if user_msg.lower() in ["end","exit"] else "search_listings"
     return state
 
 workflow = StateGraph(State)
-
 workflow.add_node("ask_user_needs", ask_user_needs)
-workflow.add_node("build_filters", build_filters)
 workflow.add_node("search_listings", search_listings)
 workflow.add_node("fetch_additional_info", fetch_additional_info)
-
 workflow.set_entry_point("ask_user_needs")
-workflow.add_conditional_edges(
-    "ask_user_needs",
-    lambda state: state["next_node"],
-    {"build_filters": "build_filters", "ask_user_needs": "ask_user_needs", "irrelevant": END}
-)
-workflow.add_edge("build_filters", "search_listings")
-workflow.add_conditional_edges(
-    "search_listings",
-    lambda state: state["next_node"],
-    {"fetch_additional_info": "fetch_additional_info", "ask_user_needs": "ask_user_needs", "search_listings": "search_listings", "end": END}
-)
-workflow.add_conditional_edges(
-    "fetch_additional_info",
-    lambda state: state["next_node"],
-    {"fetch_additional_info": "fetch_additional_info", "ask_user_needs": "ask_user_needs", "search_listings": "search_listings", "end": END}
-)
-
+workflow.add_conditional_edges("ask_user_needs", lambda s: s["next_node"])
+workflow.add_conditional_edges("search_listings", lambda s: s["next_node"])
+workflow.add_conditional_edges("fetch_additional_info", lambda s: s["next_node"])
 app = workflow.compile()
 
-def run_car_buyer_agent():
-    try:
-        initial_state = State(web_interfaces=[CardekhoInterface()], messages=[])
-        app.invoke(initial_state)
-        show_assistant_output("Conversation ended. Thank you!")
-    except Exception as e:
-        error_message = f"**AGENT ERROR:** An unexpected error occurred.\n\n```\n{traceback.format_exc()}\n```"
-        show_assistant_output(error_message)
+def bot_loop():
+    try: app.invoke(State(web_interfaces=[JsonInterface()], messages=[]))
+    except Exception: traceback.print_exc()
+    ui_output("👋 Chat ended.")
 
-def interact_with_agent(user_message, history):
-    current_response = ""
-    if user_message:
-        input_queue.put(user_message)
-
+def chat_wrapper(msg, history):
+    if msg: input_queue.put(msg)
     while True:
         try:
-            message_part = output_queue.get(timeout=0.1)
-            if message_part is not None:
-                current_response += message_part + "\n"
-                yield current_response
+            yield output_queue.get(timeout=0.1)
         except queue.Empty:
-            if waiting_for_input or not agent_thread.is_alive():
-                break
-            time.sleep(0.1)
+            if waiting_for_input: break
 
-    if current_response:
-        yield current_response
+threading.Thread(target=bot_loop, daemon=True).start()
 
 if __name__ == "__main__":
-    agent_thread = threading.Thread(target=run_car_buyer_agent, daemon=True)
-    agent_thread.start()
-
-    initial_message = ""
-    for message in interact_with_agent(None, []):
-        initial_message = message
-
-    chatbot = gr.Chatbot(
-        value=[{"role": "assistant", "content": initial_message.strip()}] if initial_message else [],
-        type="messages",
-        label="Car Buyer Chatbot",
-        height=600,
-        show_label=False
-    )
-
-    gr.ChatInterface(
-        interact_with_agent,
-        chatbot=chatbot,
-        title="Smart Car Buyer Agent 🚗",
-        description="I'm here to help you find the perfect used car. Type your requirements to start!"
-    ).launch()
+    gr.ChatInterface(fn=chat_wrapper, chatbot=gr.Chatbot(height=600, type="messages")).launch()
